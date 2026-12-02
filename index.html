@@ -222,7 +222,97 @@
   .statusbar .sep { color: rgba(245, 223, 160, 0.4); }
   .statusbar strong { color: var(--signal); font-weight: 600; }
 
+  .keybar {
+    max-width: 1280px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 20px 20px 0;
+  }
+  .keybar-inner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px 14px;
+    padding: 12px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .keybar label.field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .keybar select, .keybar input[type="text"], .keybar input[type="password"] {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 8px 10px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.85rem;
+    min-height: 38px;
+  }
+  .keybar select:focus-visible, .keybar input:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }
+  #providerSelect { min-width: 210px; }
+  #modelInput { width: 210px; }
+  #apiKeyInput { width: 260px; }
+  .keybar .remember {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--muted);
+    font-size: 0.8rem;
+    min-height: 38px;
+    cursor: pointer;
+  }
+  .keybar .remember #savedKeyLabel { color: var(--text); }
+  .keybar .remember #savedKeyLabel::before { content: '● '; color: #46A758; }
+  #replaceKeyBtn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    padding: 6px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  #replaceKeyBtn:hover { color: var(--text); border-color: var(--muted); }
+  #saveKeyBtn {
+    min-height: 38px;
+    padding: 0 16px;
+    border-radius: 4px;
+    border: 1px solid var(--signal-dim);
+    background: var(--signal);
+    color: var(--bg);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #saveKeyBtn:hover { filter: brightness(1.08); }
+  #saveKeyBtn:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+  #replaceKeyBtn:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+  .keybar .keyhint.warn { color: var(--signal); }
+  .keybar .keyhint {
+    flex-basis: 100%;
+    margin: 0;
+    color: var(--muted-dim);
+    font-size: 0.78rem;
+    line-height: 1.5;
+  }
+  .keybar [hidden] { display: none !important; }
+
   @media (max-width: 760px) {
+    .keybar { padding: 16px 16px 0; }
+    #providerSelect, #modelInput, #apiKeyInput { width: 100%; min-width: 0; }
+    .keybar label.field { flex: 1 1 100%; }
     main { flex-direction: column; padding: 16px; gap: 16px; }
     .rail { width: 100%; height: 60px; }
     .rail::before { top: 50%; left: 0; right: 0; width: auto; height: 1px; }
@@ -242,6 +332,29 @@
     </div>
     <div class="tab">prompt-improver<span class="dim">.compile</span></div>
   </div>
+
+  <section class="keybar" aria-label="AI model and API key">
+    <div class="keybar-inner">
+      <label class="field">AI provider
+        <select id="providerSelect">
+          <option value="builtin">Built-in (free, shared limits)</option>
+          <option value="groq">Groq — my own key</option>
+          <option value="openai">OpenAI — my own key</option>
+          <option value="anthropic">Anthropic Claude — my own key</option>
+          <option value="gemini">Google Gemini — my own key</option>
+        </select>
+      </label>
+      <label class="field" id="modelField" hidden>Model
+        <input type="text" id="modelInput" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field" id="keyField" hidden>API key
+        <input type="password" id="apiKeyInput" placeholder="Paste your API key" autocomplete="off" spellcheck="false">
+      </label>
+      <button type="button" id="saveKeyBtn" hidden>Save key</button>
+      <div class="remember" id="savedKeyField" hidden><span id="savedKeyLabel"></span><button type="button" id="replaceKeyBtn">Replace key</button></div>
+      <p class="keyhint" id="keyHint"></p>
+    </div>
+  </section>
 
   <main>
     <div class="pane">

@@ -3,6 +3,17 @@ const crypto = require('crypto');
 
 const redis = Redis.fromEnv();
 
+// If Redis is unreachable, keep the app working: skip shared limits and cache
+// for that request instead of failing the whole prompt.
+async function safeRedis(fn, fallback) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error('Redis unavailable:', err instanceof Error ? err.message : String(err));
+    return fallback;
+  }
+}
+
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
 
@@ -156,44 +167,130 @@ async function recordUsage(ip, tokens) {
   ]);
 }
 
-async function callGroq(messages) {
-  const response = await fetch(GROQ_API_URL, {
+/*
+ * Providers a visitor can use with their own API key.
+ * The visitor's key is used for one request only and is never stored or logged.
+ */
+const PROVIDERS = {
+  groq: { name: 'Groq', defaultModel: GROQ_MODEL },
+  openai: { name: 'OpenAI', defaultModel: 'gpt-4o-mini' },
+  anthropic: { name: 'Anthropic', defaultModel: 'claude-haiku-5-5' },
+  gemini: { name: 'Gemini', defaultModel: 'gemini-2.5-flash' }
+};
+
+class ProviderError extends Error {
+  constructor(message, status, invalidKey) {
+    super(message);
+    this.status = status;
+    this.invalidKey = invalidKey;
+  }
+}
+
+// Remove anything that looks like an API key from text before it is logged or returned.
+function redactKeys(text, apiKey) {
+  let out = String(text || '');
+  if (apiKey) out = out.split(apiKey).join('[redacted]');
+  return out.replace(/\b(sk|gsk|AIza)[-_A-Za-z0-9*.]{8,}/g, '[redacted]');
+}
+
+function readError(data, status, providerName) {
+  return data?.error?.message || data?.message || `${providerName} API request failed with status ${status}`;
+}
+
+function isInvalidKeyResponse(status, message) {
+  return status === 401 || status === 403 || (status === 400 && /api.?key/i.test(message));
+}
+
+async function postJson(url, headers, body) {
+  const response = await fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.GROQ_API_KEY}`
-    },
-    body: JSON.stringify({
-      model: GROQ_MODEL,
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body)
+  });
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    data = {};
+  }
+  return { response, data };
+}
+
+/*
+ * One completion request.
+ * ai = { provider, model, apiKey }. Without a visitor key, uses the server's Groq key.
+ */
+async function callModel(ai, messages) {
+  const provider = ai.provider || 'groq';
+  const apiKey = ai.apiKey || process.env.GROQ_API_KEY;
+  const model = ai.model || PROVIDERS[provider].defaultModel;
+  const name = PROVIDERS[provider].name;
+  const system = messages.find(m => m.role === 'system')?.content || '';
+  const userText = messages.filter(m => m.role === 'user').map(m => m.content).join('\n\n');
+
+  let response, data, content = '', usage = {};
+
+  if (provider === 'anthropic') {
+    ({ response, data } = await postJson('https://api.anthropic.com/v1/messages', {
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01'
+    }, {
+      model,
+      max_tokens: 8000,
+      temperature: 0.2,
+      system,
+      messages: [{ role: 'user', content: userText }]
+    }));
+    if (response.ok) {
+      content = (data.content || []).map(part => part.text || '').join('');
+      usage = {
+        prompt_tokens: data.usage?.input_tokens,
+        completion_tokens: data.usage?.output_tokens,
+        total_tokens: (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0)
+      };
+    }
+  } else if (provider === 'gemini') {
+    ({ response, data } = await postJson(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      { 'x-goog-api-key': apiKey },
+      {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts: [{ text: userText }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 8000 }
+      }
+    ));
+    if (response.ok) {
+      content = (data.candidates?.[0]?.content?.parts || []).map(part => part.text || '').join('');
+      usage = {
+        prompt_tokens: data.usageMetadata?.promptTokenCount,
+        completion_tokens: data.usageMetadata?.candidatesTokenCount,
+        total_tokens: data.usageMetadata?.totalTokenCount
+      };
+    }
+  } else {
+    // Groq and OpenAI share the Chat Completions format.
+    const url = provider === 'openai' ? 'https://api.openai.com/v1/chat/completions' : GROQ_API_URL;
+    ({ response, data } = await postJson(url, { Authorization: `Bearer ${apiKey}` }, {
+      model,
       messages,
       temperature: 0.2,
 
       // This is an output allowance, not a character/word limit.
       // The model can return much less when less output is required.
       max_completion_tokens: 8000
-    })
-  });
-
-  const data = await response.json();
+    }));
+    if (response.ok) {
+      content = data?.choices?.[0]?.message?.content || '';
+      usage = data.usage || {};
+    }
+  }
 
   if (!response.ok) {
-    const message =
-      data?.error?.message ||
-      `Groq API request failed with status ${response.status}`;
-
-    throw new Error(message);
+    const message = redactKeys(readError(data, response.status, name), apiKey);
+    throw new ProviderError(message, response.status, isInvalidKeyResponse(response.status, message));
   }
 
-  const choice = data?.choices?.[0];
-
-  if (!choice) {
-    throw new Error('Groq returned no completion.');
-  }
-
-  return {
-    content: choice.message?.content?.trim() || '',
-    usage: data.usage || {}
-  };
+  return { content: content.trim(), usage, model };
 }
 
 function cleanImprovedPrompt(text) {
@@ -221,8 +318,28 @@ export default async function handler(req, res) {
     });
   }
 
+  /*
+   * Optional: the visitor's own provider, model and API key.
+   */
+  const visitorKey =
+    typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+  const ai = {};
+
   try {
-    if (!process.env.GROQ_API_KEY) {
+    if (visitorKey) {
+      const provider = String(req.body?.provider || '');
+      if (!PROVIDERS[provider]) {
+        return res.status(400).json({ error: 'Unknown AI provider.' });
+      }
+      const model = String(req.body?.model || '').trim() || PROVIDERS[provider].defaultModel;
+      if (model.length > 100 || !/^[A-Za-z0-9._:\/-]+$/.test(model)) {
+        return res.status(400).json({ error: 'Model name is not valid.' });
+      }
+      if (visitorKey.length > 300) {
+        return res.status(400).json({ error: 'API key is not valid.', code: 'invalid_key' });
+      }
+      Object.assign(ai, { provider, model, apiKey: visitorKey });
+    } else if (!process.env.GROQ_API_KEY) {
       return res.status(500).json({
         error: 'GROQ_API_KEY is not configured.'
       });
@@ -245,12 +362,39 @@ export default async function handler(req, res) {
     }
 
     /*
+     * With the visitor's own key: no shared limits, no shared cache.
+     * Their own provider account sets their limits.
+     */
+    if (ai.apiKey) {
+      const result = await callModel(ai, [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: originalPrompt }
+      ]);
+      const improved = cleanImprovedPrompt(result.content);
+      if (!improved) {
+        throw new Error(`${PROVIDERS[ai.provider].name} returned an empty improved prompt.`);
+      }
+      const promptTokens = Number(result.usage?.prompt_tokens) || estimateTokens(originalPrompt);
+      const completionTokens = Number(result.usage?.completion_tokens) || estimateTokens(improved);
+      return res.status(200).json({
+        improved,
+        tokenUsage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: Number(result.usage?.total_tokens) || promptTokens + completionTokens
+        },
+        model: result.model,
+        cached: false
+      });
+    }
+
+    /*
      * Check API usage limits.
      *
      * These limits do not restrict the user's prompt length
      * or the length of the improved prompt.
      */
-    const usage = await getUsage(ip);
+    const usage = await safeRedis(() => getUsage(ip), { reqMin: 0, reqDay: 0, tokMin: 0, tokDay: 0 });
 
     if (usage.reqMin >= LIMITS.reqPerMin) {
       return res.status(429).json({
@@ -291,7 +435,7 @@ export default async function handler(req, res) {
      * The string compatibility block supports old cache entries
      * that may have been stored before the previous fix.
      */
-    const cached = await redis.get(cacheKey);
+    const cached = await safeRedis(() => redis.get(cacheKey), null);
 
     if (cached) {
       let cacheData = cached;
@@ -312,7 +456,7 @@ export default async function handler(req, res) {
         const cachedTokens =
           Number(cacheData.tokenUsage?.totalTokens) || 1;
 
-        await recordUsage(ip, cachedTokens);
+        await safeRedis(() => recordUsage(ip, cachedTokens), null);
 
         return res.status(200).json({
           improved: cacheData.improved,
@@ -332,7 +476,7 @@ export default async function handler(req, res) {
      * There is intentionally NO grading request.
      * The application only improves the user's prompt.
      */
-    const result = await callGroq([
+    const result = await callModel({}, [
       {
         role: 'system',
         content: SYSTEM_PROMPT
@@ -374,7 +518,7 @@ export default async function handler(req, res) {
     /*
      * Record this request's actual usage.
      */
-    await recordUsage(ip, totalTokens);
+    await safeRedis(() => recordUsage(ip, totalTokens), null);
 
     /*
      * Cache only the improved result and token usage.
@@ -389,7 +533,7 @@ export default async function handler(req, res) {
     /*
      * Upstash Redis handles serialization automatically.
      */
-    await redis.setex(cacheKey, 3600, cacheData);
+    await safeRedis(() => redis.setex(cacheKey, 3600, cacheData), null);
 
     return res.status(200).json({
       improved,
@@ -397,14 +541,20 @@ export default async function handler(req, res) {
       cached: false
     });
   } catch (err) {
-    console.error('Prompt improvement error:', err);
+    const message = redactKeys(err instanceof Error ? err.message : String(err), visitorKey);
+
+    // Log the message only: never the request body, which may hold the visitor's key.
+    console.error('Prompt improvement error:', message);
+
+    if (err instanceof ProviderError && err.invalidKey && visitorKey) {
+      return res.status(401).json({ error: message, code: 'invalid_key' });
+    }
+    if (err instanceof ProviderError && err.status === 429) {
+      return res.status(429).json({ error: `Provider rate limit: ${message}` });
+    }
 
     return res.status(500).json({
-      error: `Server error: ${
-        err instanceof Error
-          ? err.message
-          : String(err)
-      }`
+      error: `Server error: ${message}`
     });
   }
 }
